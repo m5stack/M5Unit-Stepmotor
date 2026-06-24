@@ -88,17 +88,21 @@ bool M5UnitStepMotor::i2cWriteBytes(uint8_t addr, uint8_t reg, uint8_t *buffer, 
 
 bool M5UnitStepMotor::i2cReadBytes(uint8_t addr, uint8_t reg, uint8_t *buffer, uint8_t length)
 {
-    uint8_t index = 0;
     _wire->beginTransmission(addr);
     _wire->write(reg);
-    _wire->endTransmission();
-    if (_wire->requestFrom(addr, length)) {
-        for (uint8_t i = 0; i < length; i++) {
-            buffer[index++] = _wire->read();
-        }
-        return true;
+    if (_wire->endTransmission() != 0) {
+        return false;
     }
-    return false;
+
+    uint8_t read_len = _wire->requestFrom(addr, length);
+    if (read_len != length) {
+        return false;
+    }
+
+    for (uint8_t i = 0; i < length; i++) {
+        buffer[i] = _wire->read();
+    }
+    return true;
 }
 
 bool M5UnitStepMotor::i2cWriteByte(uint8_t addr, uint8_t reg, uint8_t data)
@@ -152,11 +156,11 @@ bool M5UnitStepMotor::begin(TwoWire *wire, uint8_t addr, uint8_t sda, uint8_t sc
 bool M5UnitStepMotor::setI2CAddress(uint8_t addr, bool save_to_flash)
 {
     if (addr < 0x08 || addr > 0x77) {
-        return ERR_PARAM_INVALID;
+        return false;
     }
 
     if (!i2cWriteByte(_addr, UNIT_STEPMOTOR_I2C_ADDRESS_ADDR, addr)) {
-        return ERR_I2C_FAIL;
+        return false;
     }
 
     _addr = addr;
@@ -164,12 +168,12 @@ bool M5UnitStepMotor::setI2CAddress(uint8_t addr, bool save_to_flash)
 
     if (save_to_flash) {
         if (!i2cWriteByte(_addr, UNIT_STEPMOTOR_FLASH_WRITEBACK_ADDR, 0x01)) {
-            return ERR_I2C_FAIL;
+            return false;
         }
         delay(500);
     }
 
-    return ERR_OK;
+    return true;
 }
 
 uint8_t M5UnitStepMotor::getI2CAddress(void)
