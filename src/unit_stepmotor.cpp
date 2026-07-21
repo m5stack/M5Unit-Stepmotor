@@ -496,6 +496,14 @@ bool M5UnitStepMotor::getBootloaderVersion(uint8_t *fw)
     return false;
 }
 
+bool M5UnitStepMotor::getUID(uint8_t *uid)
+{
+    if (uid == nullptr) {
+        return false;
+    }
+    return i2cReadBytes(_addr, UNIT_STEPMOTOR_UID_ADDR, uid, UNIT_STEPMOTOR_UID_LENGTH);
+}
+
 void M5UnitStepMotor::jumpBootloader(void)
 {
     uint8_t value = 1;
