@@ -181,7 +181,7 @@ public:
     uint8_t getFirmwareVersion(void);
     uint8_t getFirewareVersion(void);
     bool getBootloaderVersion(uint8_t *fw);
-    bool getUID(uint8_t *uid);
+    bool getUID(uint8_t (&uid)[UNIT_STEPMOTOR_UID_LENGTH]);
     void jumpBootloader(void);
 
     void setPositionPIDRaw(int32_t p, int32_t i, int32_t d);
