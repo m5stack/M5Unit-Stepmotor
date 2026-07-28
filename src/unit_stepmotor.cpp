@@ -6,6 +6,8 @@
 
 #include "unit_stepmotor.h"
 
+#include <string.h>
+
 static void encodeU16(uint8_t *buffer, uint16_t value)
 {
     buffer[0] = value & 0xFF;
@@ -494,6 +496,15 @@ bool M5UnitStepMotor::getBootloaderVersion(uint8_t *fw)
         return true;
     }
     return false;
+}
+
+bool M5UnitStepMotor::getUID(uint8_t (&uid)[UNIT_STEPMOTOR_UID_LENGTH])
+{
+    if (!i2cReadBytes(_addr, UNIT_STEPMOTOR_UID_ADDR, uid, UNIT_STEPMOTOR_UID_LENGTH)) {
+        memset(uid, 0, sizeof(uid));
+        return false;
+    }
+    return true;
 }
 
 void M5UnitStepMotor::jumpBootloader(void)
