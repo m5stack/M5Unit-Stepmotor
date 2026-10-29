@@ -10,7 +10,7 @@
 #include "Arduino.h"
 #include "Wire.h"
 
-#define UNIT_STEPMOTOR_ADDR (0x68)
+#define UNIT_STEPMOTOR_ADDR (0x60)
 
 #define UNIT_STEPMOTOR_MOTOR_CONFIG_ADDR                (0x00)
 #define UNIT_STEPMOTOR_MOTOR_MODE_ADDR                  (0x00)
@@ -22,8 +22,9 @@
 #define UNIT_STEPMOTOR_MOTOR_ERROR_CODE_ADDR            (0x0D)
 #define UNIT_STEPMOTOR_MOTOR_STALL_PROTECT_ADDR         (0x0F)
 
-#define UNIT_STEPMOTOR_MOTOR_ID_ADDR     (0x10)
-#define UNIT_STEPMOTOR_MOTOR_HOMING_ADDR (0x11)
+#define UNIT_STEPMOTOR_MOTOR_ID_ADDR            (0x10)
+#define UNIT_STEPMOTOR_MOTOR_HOMING_ADDR        (0x11)
+#define UNIT_STEPMOTOR_MOTOR_HOMING_CANCEL_ADDR (0x12)
 
 #define UNIT_STEPMOTOR_MOTOR_SPEED_CTRL_ADDR    (0x20)
 #define UNIT_STEPMOTOR_MOTOR_SPEED_RPM_SET_ADDR (0x20)
@@ -52,11 +53,14 @@
 #define UNIT_STEPMOTOR_UID_LENGTH (12)
 
 #define UNIT_STEPMOTOR_FLASH_WRITEBACK_ADDR    (0xF0)
-#define UPGRADE_BOOTLOADER_REG                 (0xE0)
 #define UNIT_STEPMOTOR_BOOTLOADER_VERSION_ADDR (0xFC)
 #define JUMP_TO_BOOTLOADER_REG                 (0xFD)
 #define UNIT_STEPMOTOR_FIRMWARE_VERSION_ADDR   (0xFE)
 #define UNIT_STEPMOTOR_I2C_ADDRESS_ADDR        (0xFF)
+
+/* Bootloader 不是寄存器访问，而是固定从机地址 0x54 + 命令字
+   （0x06 = 写 2KB 页，0x77 = 跳转 APP）。原 UPGRADE_BOOTLOADER_REG(0xE0)
+   与 UID 起始地址冲突且从未使用，已移除。 */
 
 #define DISABLE (0)
 #define ENABLE  (1)
@@ -149,6 +153,7 @@ public:
     MotorErrorCode_t getMotorErrorCode(void);
 
     void setMotorHoming(bool is_enable);
+    void cancelMotorHoming(void);
 
     void setMotorSpeedRPM(int16_t rpm);
     int16_t getMotorSpeedRPM(void);
@@ -167,7 +172,8 @@ public:
     uint16_t getMotorPositionRPM(void);
     int16_t getRealTimeMotorPositionRPM(void);
 
-    void setMotorEncoderValue(int32_t encode);
+    /* 0x80 编码器计数只接受全 0 写入（把内部计数清零），其他值固件会忽略 */
+    void resetMotorEncoder(void);
     int32_t getMotorEncoderValue(void);
 
     void saveCurrentAngleToFlash(void);
