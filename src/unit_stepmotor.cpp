@@ -269,6 +269,11 @@ void M5UnitStepMotor::setMotorHoming(bool is_enable)
     i2cWriteByte(_addr, UNIT_STEPMOTOR_MOTOR_HOMING_ADDR, is_enable ? ENABLE : DISABLE);
 }
 
+void M5UnitStepMotor::cancelMotorHoming(void)
+{
+    i2cWriteByte(_addr, UNIT_STEPMOTOR_MOTOR_HOMING_CANCEL_ADDR, ENABLE);
+}
+
 void M5UnitStepMotor::setMotorSpeedRPM(int16_t rpm)
 {
     uint8_t write_buf[2];
@@ -334,12 +339,13 @@ int32_t M5UnitStepMotor::getRealTimeMotorPositionTurn(void)
 
 void M5UnitStepMotor::setMotorPositionAngle(uint16_t angle)
 {
-    if (angle > 360) {
-        angle = 360;
-    }
+    /* 协议 4.14：0x48 ~ 0x49 为 degree x100，取值必须落在 0 ~ 35999。
+       传 360 及以上固件会规范化为下一圈的 0.00 度，这里提前取模，
+       保证写下去的永远是合法值。 */
+    uint32_t angle_x100 = ((uint32_t)angle * 100U) % 36000U;
 
     uint8_t write_buf[2];
-    encodeU16(write_buf, angle * 100);
+    encodeU16(write_buf, (uint16_t)angle_x100);
     i2cWriteBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_ANGLE_SET_ADDR, write_buf, 2);
 }
 
@@ -378,10 +384,10 @@ int16_t M5UnitStepMotor::getRealTimeMotorPositionRPM(void)
     return decodeI16(read_buf) / 100;
 }
 
-void M5UnitStepMotor::setMotorEncoderValue(int32_t encode)
+void M5UnitStepMotor::resetMotorEncoder(void)
 {
-    uint8_t write_buf[4];
-    encodeI32(write_buf, encode);
+    /* 协议 4.17：0x80 ~ 0x83 只有写入全 0 才有效，作用是把编码器坐标清零 */
+    uint8_t write_buf[4] = {0, 0, 0, 0};
     i2cWriteBytes(_addr, UNIT_STEPMOTOR_MOTOR_ENCODER_ADDR, write_buf, 4);
 }
 
