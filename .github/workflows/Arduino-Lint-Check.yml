@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: arduino/arduino-lint-action@v2
         with:
-          library-manager: update
+          # Switch to update after the library is listed in Library Manager.
+          library-manager: submit
           compliance: strict
           project-type: all

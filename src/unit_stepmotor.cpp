@@ -8,6 +8,8 @@
 
 #include <string.h>
 
+/* 所有底层 I2C 事务只执行一次，库内不自动重试；需要重试时由上层应用处理。 */
+
 static void encodeU16(uint8_t *buffer, uint16_t value)
 {
     buffer[0] = value & 0xFF;
@@ -68,13 +70,8 @@ void M5UnitStepMotor::i2cBegin(TwoWire *wire, uint8_t sda, uint8_t scl, long fre
 
 bool M5UnitStepMotor::i2cExist(uint8_t addr)
 {
-    int error;
     _wire->beginTransmission(addr);
-    error = _wire->endTransmission();
-    if (error == 0) {
-        return true;
-    }
-    return false;
+    return _wire->endTransmission() == 0;
 }
 
 bool M5UnitStepMotor::i2cWriteBytes(uint8_t addr, uint8_t reg, uint8_t *buffer, uint8_t length)
@@ -82,10 +79,7 @@ bool M5UnitStepMotor::i2cWriteBytes(uint8_t addr, uint8_t reg, uint8_t *buffer, 
     _wire->beginTransmission(addr);
     _wire->write(reg);
     _wire->write(buffer, length);
-    if (_wire->endTransmission() == 0) {
-        return true;
-    }
-    return false;
+    return _wire->endTransmission() == 0;
 }
 
 bool M5UnitStepMotor::i2cReadBytes(uint8_t addr, uint8_t reg, uint8_t *buffer, uint8_t length)
@@ -98,6 +92,9 @@ bool M5UnitStepMotor::i2cReadBytes(uint8_t addr, uint8_t reg, uint8_t *buffer, u
 
     uint8_t read_len = _wire->requestFrom(addr, length);
     if (read_len != length) {
+        while (_wire->available()) {
+            _wire->read();
+        }
         return false;
     }
 
@@ -112,22 +109,14 @@ bool M5UnitStepMotor::i2cWriteByte(uint8_t addr, uint8_t reg, uint8_t data)
     _wire->beginTransmission(addr);
     _wire->write(reg);
     _wire->write(data);
-    if (_wire->endTransmission() == 0) {
-        return true;
-    }
-    return false;
+    return _wire->endTransmission() == 0;
 }
 
 uint8_t M5UnitStepMotor::i2cReadByte(uint8_t addr, uint8_t reg)
 {
-    _wire->beginTransmission(addr);
-    _wire->write(reg);
-    _wire->endTransmission();
-
-    if (_wire->requestFrom(addr, (uint8_t)1)) {
-        return _wire->read();
-    }
-    return 0;
+    uint8_t data = 0;
+    i2cReadBytes(addr, reg, &data, 1);
+    return data;
 }
 
 bool M5UnitStepMotor::i2cWriteBitOn(uint8_t addr, uint8_t reg, uint8_t data)
@@ -181,6 +170,63 @@ bool M5UnitStepMotor::setI2CAddress(uint8_t addr, bool save_to_flash)
 uint8_t M5UnitStepMotor::getI2CAddress(void)
 {
     return i2cReadByte(_addr, UNIT_STEPMOTOR_I2C_ADDRESS_ADDR);
+}
+
+bool M5UnitStepMotor::setI2CIdleSleepTimeout(uint8_t seconds)
+{
+    return i2cWriteByte(_addr, UNIT_STEPMOTOR_I2C_IDLE_SLEEP_TIMEOUT_ADDR, seconds);
+}
+
+bool M5UnitStepMotor::getI2CIdleSleepTimeout(uint8_t *seconds)
+{
+    if (!seconds) {
+        return false;
+    }
+
+    uint8_t read_data = 0;
+    if (!i2cReadBytes(_addr, UNIT_STEPMOTOR_I2C_IDLE_SLEEP_TIMEOUT_ADDR, &read_data, 1)) {
+        return false;
+    }
+
+    *seconds = read_data;
+    return true;
+}
+
+bool M5UnitStepMotor::setEncoderLedPower(uint8_t is_enable)
+{
+    if (is_enable > 1) {
+        return false;
+    }
+    MotorState_t state;
+    if (!getMotorState(&state) || state != MOTOR_READY) {
+        return false;
+    }
+    if (!i2cWriteByte(_addr, UNIT_STEPMOTOR_ENCODER_LED_POWER_ADDR, is_enable)) {
+        return false;
+    }
+
+    delay(5);
+
+    uint8_t readback = 0xFF;
+    if (!getEncoderLedPower(&readback)) {
+        return false;
+    }
+    return readback == is_enable;
+}
+
+bool M5UnitStepMotor::getEncoderLedPower(uint8_t *is_enable)
+{
+    if (!is_enable) {
+        return false;
+    }
+
+    uint8_t read_data = 0;
+    if (!i2cReadBytes(_addr, UNIT_STEPMOTOR_ENCODER_LED_POWER_ADDR, &read_data, 1)) {
+        return false;
+    }
+
+    *is_enable = (read_data != 0) ? 1 : 0;
+    return true;
 }
 
 void M5UnitStepMotor::setMotorID(uint8_t id, bool save_to_flash)
@@ -254,14 +300,59 @@ void M5UnitStepMotor::releaseMotorStallProtection(void)
     i2cWriteByte(_addr, UNIT_STEPMOTOR_MOTOR_RELEASE_STALL_PROTECT_ADDR, ENABLE);
 }
 
+bool M5UnitStepMotor::getMotorConfig(MotorMode_t *mode, MotorDriverMode_t *driver, MotorCalibrationMode_t *calibration)
+{
+    uint8_t data[3];
+    if (!mode || !driver || !calibration ||
+        !i2cReadBytes(_addr, UNIT_STEPMOTOR_MOTOR_CONFIG_ADDR, data, sizeof(data))) {
+        return false;
+    }
+    if (data[0] < SPEED_MODE || data[0] > ENCODER_MODE || data[1] > MOTOR_HALF_PHASE || data[2] > MOTOR_MEMORY_MODE) {
+        return false;
+    }
+    *mode        = (MotorMode_t)data[0];
+    *driver      = (MotorDriverMode_t)data[1];
+    *calibration = (MotorCalibrationMode_t)data[2];
+    return true;
+}
+
+bool M5UnitStepMotor::getMotorState(MotorState_t *state)
+{
+    uint8_t value;
+    if (!state || !i2cReadBytes(_addr, UNIT_STEPMOTOR_MOTOR_STATUS_ADDR, &value, 1) || value > MOTOR_ERROR) {
+        return false;
+    }
+    *state = (MotorState_t)value;
+    return true;
+}
+
 MotorState_t M5UnitStepMotor::getMotorState()
 {
-    return (MotorState_t)i2cReadByte(_addr, UNIT_STEPMOTOR_MOTOR_STATUS_ADDR);
+    MotorState_t state = MOTOR_READY;
+    getMotorState(&state);
+    return state;
+}
+
+bool M5UnitStepMotor::getMotorErrorCode(MotorErrorCode_t *error)
+{
+    uint8_t value;
+    if (!error || !i2cReadBytes(_addr, UNIT_STEPMOTOR_MOTOR_ERROR_CODE_ADDR, &value, 1) || value > ERR_OVER_RANGE) {
+        return false;
+    }
+    *error = (MotorErrorCode_t)value;
+    return true;
 }
 
 MotorErrorCode_t M5UnitStepMotor::getMotorErrorCode(void)
 {
-    return (MotorErrorCode_t)i2cReadByte(_addr, UNIT_STEPMOTOR_MOTOR_ERROR_CODE_ADDR);
+    MotorErrorCode_t error = ERR_NON;
+    getMotorErrorCode(&error);
+    return error;
+}
+
+bool M5UnitStepMotor::startMotorHoming()
+{
+    return i2cWriteByte(_addr, UNIT_STEPMOTOR_MOTOR_HOMING_ADDR, ENABLE);
 }
 
 void M5UnitStepMotor::setMotorHoming(bool is_enable)
@@ -295,25 +386,50 @@ int16_t M5UnitStepMotor::getRealTimeMotorSpeedRPM(void)
     return decodeI16(read_buf) / 100;
 }
 
-void M5UnitStepMotor::setMotorPosition(int32_t position)
+bool M5UnitStepMotor::setMotorPositionX100(int32_t position_x100)
 {
     uint8_t write_buf[4];
-    encodeI32(write_buf, clampPositionX100((int64_t)position * 100));
-    i2cWriteBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_SET_ADDR, write_buf, 4);
+    encodeI32(write_buf, clampPositionX100(position_x100));
+    return i2cWriteBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_SET_ADDR, write_buf, 4);
+}
+
+bool M5UnitStepMotor::getMotorPositionX100(int32_t *position_x100)
+{
+    uint8_t read_buf[4];
+    if (!position_x100 || !i2cReadBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_SET_ADDR, read_buf, 4)) {
+        return false;
+    }
+    *position_x100 = decodeI32(read_buf);
+    return true;
+}
+
+bool M5UnitStepMotor::getRealTimeMotorPositionX100(int32_t *position_x100)
+{
+    uint8_t read_buf[4];
+    if (!position_x100 || !i2cReadBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_GET_ADDR, read_buf, 4)) {
+        return false;
+    }
+    *position_x100 = decodeI32(read_buf);
+    return true;
+}
+
+void M5UnitStepMotor::setMotorPosition(int32_t position)
+{
+    setMotorPositionX100(clampPositionX100((int64_t)position * 100));
 }
 
 int32_t M5UnitStepMotor::getMotorPosition(void)
 {
-    uint8_t read_buf[4] = {0, 0, 0, 0};
-    i2cReadBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_SET_ADDR, read_buf, 4);
-    return decodeI32(read_buf) / 100;
+    int32_t position_x100 = 0;
+    getMotorPositionX100(&position_x100);
+    return position_x100 / 100;
 }
 
 int32_t M5UnitStepMotor::getRealTimeMotorPosition(void)
 {
-    uint8_t read_buf[4] = {0, 0, 0, 0};
-    i2cReadBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_GET_ADDR, read_buf, 4);
-    return decodeI32(read_buf) / 100;
+    int32_t position_x100 = 0;
+    getRealTimeMotorPositionX100(&position_x100);
+    return position_x100 / 100;
 }
 
 void M5UnitStepMotor::setMotorPositionTurn(int32_t turn)
@@ -337,30 +453,50 @@ int32_t M5UnitStepMotor::getRealTimeMotorPositionTurn(void)
     return decodeI32(read_buf);
 }
 
+bool M5UnitStepMotor::setMotorPositionAngleX100(uint16_t angle_x100)
+{
+    uint8_t write_buf[2];
+    encodeU16(write_buf, angle_x100 % 36000U);
+    return i2cWriteBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_ANGLE_SET_ADDR, write_buf, 2);
+}
+
+bool M5UnitStepMotor::getMotorPositionAngleX100(uint16_t *angle_x100)
+{
+    uint8_t read_buf[2];
+    if (!angle_x100 || !i2cReadBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_ANGLE_SET_ADDR, read_buf, 2)) {
+        return false;
+    }
+    *angle_x100 = decodeU16(read_buf);
+    return true;
+}
+
+bool M5UnitStepMotor::getRealTimeMotorPositionAngleX100(uint16_t *angle_x100)
+{
+    uint8_t read_buf[2];
+    if (!angle_x100 || !i2cReadBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_ANGLE_GET_ADDR, read_buf, 2)) {
+        return false;
+    }
+    *angle_x100 = decodeU16(read_buf);
+    return true;
+}
+
 void M5UnitStepMotor::setMotorPositionAngle(uint16_t angle)
 {
-    /* 协议 4.14：0x48 ~ 0x49 为 degree x100，取值必须落在 0 ~ 35999。
-       传 360 及以上固件会规范化为下一圈的 0.00 度，这里提前取模，
-       保证写下去的永远是合法值。 */
-    uint32_t angle_x100 = ((uint32_t)angle * 100U) % 36000U;
-
-    uint8_t write_buf[2];
-    encodeU16(write_buf, (uint16_t)angle_x100);
-    i2cWriteBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_ANGLE_SET_ADDR, write_buf, 2);
+    setMotorPositionAngleX100((uint16_t)(((uint32_t)angle * 100U) % 36000U));
 }
 
 uint16_t M5UnitStepMotor::getMotorPositionAngle(void)
 {
-    uint8_t read_buf[2] = {0, 0};
-    i2cReadBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_ANGLE_SET_ADDR, read_buf, 2);
-    return decodeU16(read_buf) / 100;
+    uint16_t angle_x100 = 0;
+    getMotorPositionAngleX100(&angle_x100);
+    return angle_x100 / 100;
 }
 
 uint16_t M5UnitStepMotor::getRealTimeMotorPositionAngle(void)
 {
-    uint8_t read_buf[2] = {0, 0};
-    i2cReadBytes(_addr, UNIT_STEPMOTOR_MOTOR_POSITION_ANGLE_GET_ADDR, read_buf, 2);
-    return decodeU16(read_buf) / 100;
+    uint16_t angle_x100 = 0;
+    getRealTimeMotorPositionAngleX100(&angle_x100);
+    return angle_x100 / 100;
 }
 
 void M5UnitStepMotor::setMotorPositionRPM(uint16_t rpm)
@@ -424,6 +560,38 @@ LedMode_t M5UnitStepMotor::getLedMode()
     return (LedMode_t)i2cReadByte(_addr, UNIT_STEPMOTOR_LED_MODE_ADDR);
 }
 
+bool M5UnitStepMotor::setLedStateHold(uint8_t hold)
+{
+    if (hold > 1) {
+        return false;
+    }
+    if (!i2cWriteByte(_addr, UNIT_STEPMOTOR_LED_STATE_HOLD_ADDR, hold)) {
+        return false;
+    }
+
+    delay(5);
+    uint8_t readback = 0xFF;
+    if (!getLedStateHold(&readback)) {
+        return false;
+    }
+    return readback == hold;
+}
+
+bool M5UnitStepMotor::getLedStateHold(uint8_t *hold)
+{
+    if (!hold) {
+        return false;
+    }
+
+    uint8_t read_data = 0;
+    if (!i2cReadBytes(_addr, UNIT_STEPMOTOR_LED_STATE_HOLD_ADDR, &read_data, 1)) {
+        return false;
+    }
+
+    *hold = (read_data != 0) ? 1 : 0;
+    return true;
+}
+
 void M5UnitStepMotor::LedSetState(LEDColor_t led_index, uint8_t is_enable)
 {
     uint8_t reg = (led_index == LED_RED_1) ? UNIT_STEPMOTOR_LED_RED_1_ADDR : UNIT_STEPMOTOR_LED_RED_2_ADDR;
@@ -484,9 +652,26 @@ void M5UnitStepMotor::getPositionPID(float *p, float *i, float *d)
     }
 }
 
+bool M5UnitStepMotor::getFirmwareVersion(uint8_t *version)
+{
+    if (!version) {
+        return false;
+    }
+
+    uint8_t read_data = 0;
+    if (!i2cReadBytes(_addr, UNIT_STEPMOTOR_FIRMWARE_VERSION_ADDR, &read_data, 1)) {
+        return false;
+    }
+
+    *version = read_data;
+    return true;
+}
+
 uint8_t M5UnitStepMotor::getFirmwareVersion()
 {
-    return i2cReadByte(_addr, UNIT_STEPMOTOR_FIRMWARE_VERSION_ADDR);
+    uint8_t version = 0;
+    getFirmwareVersion(&version);
+    return version;
 }
 
 uint8_t M5UnitStepMotor::getFirewareVersion()

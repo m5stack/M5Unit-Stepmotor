@@ -5,7 +5,7 @@
  */
 
 #include "Arduino.h"
-#include "unit_stepmotor.h"
+#include <M5Unit-StepMotor.h>
 
 M5UnitStepMotor stepmotor;
 
@@ -24,7 +24,14 @@ static const int32_t TEST_POSITION_TURN            = 2;
 static const uint16_t TEST_POSITION_ANGLE          = 0;
 static const uint32_t PRINT_INTERVAL_MS            = 500;
 static const uint8_t CONFIG_VERIFY_RETRY_COUNT     = 5;
-static const uint16_t CONFIG_VERIFY_RETRY_DELAY_MS = 0;
+static const uint16_t CONFIG_VERIFY_RETRY_DELAY_MS = 10;
+static const uint32_t HOMING_TIMEOUT_MS            = 15000;
+static const uint32_t POSITION_TIMEOUT_MS          = 30000;  // Increase for longer moves.
+static const int32_t POSITION_TOLERANCE_X100       = 80;     // V1 stops within 0.8 degrees.
+static const int64_t TARGET_X100                   = TEST_POSITION_TURN * 36000LL + TEST_POSITION_ANGLE * 100LL;
+
+static bool testRunning       = false;
+static uint32_t moveStartedMs = 0;
 
 static const char *motorStateName(MotorState_t state)
 {
@@ -56,223 +63,189 @@ static const char *motorErrorName(MotorErrorCode_t error)
     }
 }
 
-static const char *motorModeName(MotorMode_t mode)
+static bool verifyMotorModeConfig(MotorMode_t expectedMode)
 {
-    switch (mode) {
-        case SPEED_MODE:
-            return "SPEED";
-        case POSITION_MODE:
-            return "POSITION";
-        case ENCODER_MODE:
-            return "ENCODER";
-        default:
-            return "UNKNOWN";
-    }
-}
-
-static const char *motorDriverModeName(MotorDriverMode_t mode)
-{
-    switch (mode) {
-        case MOTOR_1PHASE:
-            return "1PHASE";
-        case MOTOR_2PHASE:
-            return "2PHASE";
-        case MOTOR_HALF_PHASE:
-            return "HALF_PHASE";
-        default:
-            return "UNKNOWN";
-    }
-}
-
-static const char *motorCalibrationModeName(MotorCalibrationMode_t mode)
-{
-    switch (mode) {
-        case MOTOR_RELATIVE_MODE:
-            return "RELATIVE";
-        case MOTOR_ABSOLUTE_MODE:
-            return "ABSOLUTE";
-        case MOTOR_MEMORY_MODE:
-            return "MEMORY";
-        default:
-            return "UNKNOWN";
-    }
-}
-
-static void printMotorState(const char *prefix)
-{
-    MotorState_t state     = stepmotor.getMotorState();
-    MotorErrorCode_t error = stepmotor.getMotorErrorCode();
-
-    Serial.printf("%s state=%s(%d), error=%s(%d)\r\n", prefix, motorStateName(state), state, motorErrorName(error),
-                  error);
-}
-
-static bool verifyMotorModeConfig(MotorMode_t expectedMotorMode, MotorDriverMode_t expectedDriverMode,
-                                  MotorCalibrationMode_t expectedCalibrationMode)
-{
-    MotorMode_t actualMotorMode                  = stepmotor.getMotorMode();
-    MotorDriverMode_t actualDriverMode           = stepmotor.getMotorDriverMode();
-    MotorCalibrationMode_t actualCalibrationMode = stepmotor.getMotorCalibrationMode();
-
-    for (uint8_t i = 0; i < CONFIG_VERIFY_RETRY_COUNT; i++) {
-        if (actualMotorMode == expectedMotorMode && actualDriverMode == expectedDriverMode &&
-            actualCalibrationMode == expectedCalibrationMode) {
-            break;
+    // V1 clears the previous targets on a Speed/Position transition. Wait before writing a new target.
+    for (uint8_t i = 0; i < CONFIG_VERIFY_RETRY_COUNT; ++i) {
+        delay(CONFIG_VERIFY_RETRY_DELAY_MS);
+        MotorMode_t mode;
+        MotorDriverMode_t driver;
+        MotorCalibrationMode_t calibration;
+        if (stepmotor.getMotorConfig(&mode, &driver, &calibration) && mode == expectedMode && driver == MOTOR_2PHASE &&
+            calibration == MOTOR_RELATIVE_MODE) {
+            Serial.println("Motor mode config verify: OK");
+            return true;
         }
-
-        actualMotorMode       = stepmotor.getMotorMode();
-        actualDriverMode      = stepmotor.getMotorDriverMode();
-        actualCalibrationMode = stepmotor.getMotorCalibrationMode();
     }
-
-    bool motorModeOk       = (actualMotorMode == expectedMotorMode);
-    bool driverModeOk      = (actualDriverMode == expectedDriverMode);
-    bool calibrationModeOk = (actualCalibrationMode == expectedCalibrationMode);
-    bool allOk             = motorModeOk && driverModeOk && calibrationModeOk;
-
-    Serial.printf(
-        "Motor mode config verify: %s\r\n"
-        "  motor mode: expected=%s(%d/0x%02X), read=%s(%d/0x%02X), %s\r\n"
-        "  driver mode: expected=%s(%d/0x%02X), read=%s(%d/0x%02X), %s\r\n"
-        "  calibration mode: expected=%s(%d/0x%02X), read=%s(%d/0x%02X), %s\r\n",
-        allOk ? "OK" : "FAIL", motorModeName(expectedMotorMode), expectedMotorMode, (uint8_t)expectedMotorMode,
-        motorModeName(actualMotorMode), actualMotorMode, (uint8_t)actualMotorMode, motorModeOk ? "OK" : "FAIL",
-        motorDriverModeName(expectedDriverMode), expectedDriverMode, (uint8_t)expectedDriverMode,
-        motorDriverModeName(actualDriverMode), actualDriverMode, (uint8_t)actualDriverMode,
-        driverModeOk ? "OK" : "FAIL", motorCalibrationModeName(expectedCalibrationMode), expectedCalibrationMode,
-        (uint8_t)expectedCalibrationMode, motorCalibrationModeName(actualCalibrationMode), actualCalibrationMode,
-        (uint8_t)actualCalibrationMode, calibrationModeOk ? "OK" : "FAIL");
-
-    return allOk;
+    Serial.println("Motor mode config verify: FAIL");
+    return false;
 }
 
-static void printMotorModeConfig(const char *prefix)
+static bool readMotorState(MotorState_t &state)
 {
-    MotorMode_t motorMode                  = stepmotor.getMotorMode();
-    MotorDriverMode_t driverMode           = stepmotor.getMotorDriverMode();
-    MotorCalibrationMode_t calibrationMode = stepmotor.getMotorCalibrationMode();
-
-    Serial.printf("%s motor=%s(%d/0x%02X), driver=%s(%d/0x%02X), calibration=%s(%d/0x%02X)\r\n", prefix,
-                  motorModeName(motorMode), motorMode, (uint8_t)motorMode, motorDriverModeName(driverMode), driverMode,
-                  (uint8_t)driverMode, motorCalibrationModeName(calibrationMode), calibrationMode,
-                  (uint8_t)calibrationMode);
+    MotorErrorCode_t error;
+    if (!stepmotor.getMotorState(&state) || !stepmotor.getMotorErrorCode(&error)) {
+        Serial.println("I2C status read failed.");
+        return false;
+    }
+    if (state == MOTOR_ERROR || error != ERR_NON) {
+        Serial.printf("Motor fault: state=%s, error=%s (%d)\r\n", motorStateName(state), motorErrorName(error), error);
+        return false;
+    }
+    return true;
 }
 
-static void waitMotorReadyAfterHoming()
+static bool homeMotor()
 {
+    uint8_t enabled;
+    if (!stepmotor.getEncoderLedPower(&enabled) || !enabled) {
+        Serial.println("Encoder LED off or unreadable. Check the unit before homing.");
+        return false;
+    }
     Serial.println("Start homing...");
-    stepmotor.setMotorHoming(true);
+    if (!stepmotor.startMotorHoming()) {
+        Serial.println("Homing command failed.");
+        return false;
+    }
 
-    delay(500);  // Wait for homing to start
-
-    while (true) {
-        MotorState_t state     = stepmotor.getMotorState();
-        MotorErrorCode_t error = stepmotor.getMotorErrorCode();
-
-        Serial.printf("Homing state=%s(%d), error=%s(%d)\r\n", motorStateName(state), state, motorErrorName(error),
-                      error);
-
-        if (state == MOTOR_READY) {
-            Serial.println("Homing finished, motor is READY.");
-            delay(500);
-            break;
+    const uint32_t start = millis();
+    uint8_t readyCount   = 0;
+    while (millis() - start < HOMING_TIMEOUT_MS) {
+        delay(50);
+        MotorState_t state;
+        if (!readMotorState(state)) {
+            return false;
         }
+        // A short move can finish between polls. Never accept just the first Ready sample.
+        readyCount = (state == MOTOR_READY) ? readyCount + 1 : 0;
+        if (readyCount >= 2) {
+            Serial.println("Homing finished, motor is READY.");
+            return true;
+        }
+    }
+    Serial.println("Homing timed out.");
+    return false;
+}
 
-        delay(300);
+static void stopTest()
+{
+    testRunning = false;
+    if (TEST_MODE == TEST_POSITION_MODE) {
+        stepmotor.setMotorPositionRPM(0);
+    } else {
+        stepmotor.setMotorSpeedRPM(0);
+    }
+    delay(20);
+    MotorState_t state;
+    if (!stepmotor.getMotorState(&state) || state != MOTOR_READY) {
+        Serial.println("Stop not confirmed. Check the motor and power supply.");
     }
 }
 
-void runSpeedModeTest()
+static bool startPositionTest()
 {
-    Serial.println("Configure speed mode test.");
-    stepmotor.setMotorMode(SPEED_MODE);
-    stepmotor.setMotorSpeedRPM(TEST_RPM);
-
-    Serial.printf("Speed mode RPM set to %d.\r\n", TEST_RPM);
-    printMotorState("Speed test");
-}
-
-void runPositionModeTest()
-{
-    Serial.println("Configure position mode test.");
     stepmotor.setMotorMode(POSITION_MODE);
-    printMotorModeConfig("Position test after setMotorMode");
+    if (!verifyMotorModeConfig(POSITION_MODE)) {
+        return false;
+    }
 
+    // Set the absolute target before enabling motion. Angles are in whole degrees (0..359).
     stepmotor.setMotorPositionTurn(TEST_POSITION_TURN);
-    Serial.printf("Position turn readback=%ld.\r\n", (long)stepmotor.getMotorPositionTurn());
-
     stepmotor.setMotorPositionAngle(TEST_POSITION_ANGLE);
-    Serial.printf("Position angle readback=%u.\r\n", stepmotor.getMotorPositionAngle());
-
+    delay(10);
+    int32_t target;
+    if (!stepmotor.getMotorPositionX100(&target) || target != TARGET_X100) {
+        Serial.println("Position target verification failed.");
+        return false;
+    }
     stepmotor.setMotorPositionRPM(TEST_RPM);
-    Serial.printf("Position RPM readback=%u.\r\n", stepmotor.getMotorPositionRPM());
-
-    Serial.printf("Position mode turn=%ld, angle=%u, RPM=%d. Readback: turn=%ld, angle=%u, RPM=%u.\r\n",
-                  (long)TEST_POSITION_TURN, TEST_POSITION_ANGLE, TEST_RPM, (long)stepmotor.getMotorPositionTurn(),
-                  stepmotor.getMotorPositionAngle(), stepmotor.getMotorPositionRPM());
-    printMotorState("Position test");
+    delay(10);
+    return stepmotor.getMotorPositionRPM() == TEST_RPM;
 }
 
 void setup()
 {
     Serial.begin(115200);
     delay(1000);
-
-    Serial.println();
     Serial.println("Unit StepMotor serial test start.");
-
     while (!stepmotor.begin(&Wire, I2C_ADDR, I2C_SDA, I2C_SCL, I2C_FREQ)) {
         Serial.println("Unit StepMotor init failed, retry...");
         delay(1000);
     }
 
-    Serial.println("Unit StepMotor init success.");
-
-    Serial.println("Configure base motor mode: speed, 2phase, relative.");
     stepmotor.setMotorMode(SPEED_MODE);
-    printMotorModeConfig("After setMotorMode");
     stepmotor.setMotorDriverMode(MOTOR_2PHASE);
-    printMotorModeConfig("After setMotorDriverMode");
     stepmotor.setMotorCalibrationMode(MOTOR_RELATIVE_MODE);
-    printMotorModeConfig("After setMotorCalibrationMode");
-    verifyMotorModeConfig(SPEED_MODE, MOTOR_2PHASE, MOTOR_RELATIVE_MODE);
-    printMotorState("After base config");
-
-    waitMotorReadyAfterHoming();
+    if (!verifyMotorModeConfig(SPEED_MODE)) {
+        return;
+    }
+    if (!homeMotor()) {
+        stepmotor.cancelMotorHoming();
+        delay(20);
+        MotorState_t state;
+        if (!stepmotor.getMotorState(&state) || state != MOTOR_READY) {
+            Serial.println("Homing stop not confirmed. Check the motor.");
+        }
+        return;
+    }
 
     if (TEST_MODE == TEST_POSITION_MODE) {
-        runPositionModeTest();
+        testRunning = startPositionTest();
     } else {
-        runSpeedModeTest();
+        // Speed mode was selected and verified before homing. This test runs continuously.
+        stepmotor.setMotorSpeedRPM(TEST_RPM);
+        delay(10);
+        testRunning = stepmotor.getMotorSpeedRPM() == TEST_RPM;
     }
+    if (!testRunning) {
+        Serial.println("Motion setup failed.");
+        stopTest();
+        return;
+    }
+    moveStartedMs = millis();
 }
 
 void loop()
 {
-    static uint32_t last_print_ms = 0;
-    uint32_t now                  = millis();
-
-    if (now - last_print_ms < PRINT_INTERVAL_MS) {
+    static uint32_t lastPrintMs = 0;
+    if (!testRunning) {
+        delay(100);
+        return;
+    }
+    const uint32_t now = millis();
+    if (TEST_MODE == TEST_POSITION_MODE && now - moveStartedMs >= POSITION_TIMEOUT_MS) {
+        Serial.println("Position timed out.");
+        stopTest();
+        return;
+    }
+    if (now - lastPrintMs < PRINT_INTERVAL_MS) {
         delay(10);
         return;
     }
-    last_print_ms = now;
+    lastPrintMs = now;
 
-    int32_t encoder        = stepmotor.getMotorEncoderValue();
-    MotorState_t state     = stepmotor.getMotorState();
-    MotorErrorCode_t error = stepmotor.getMotorErrorCode();
-
-    Serial.printf("Encoder=%ld, state=%s(%d), error=%s(%d)", (long)encoder, motorStateName(state), state,
-                  motorErrorName(error), error);
-
+    MotorState_t state;
+    if (!readMotorState(state)) {
+        stopTest();
+        return;
+    }
+    Serial.printf("Encoder=%ld, state=%s", (long)stepmotor.getMotorEncoderValue(), motorStateName(state));
     if (TEST_MODE == TEST_POSITION_MODE) {
-        Serial.printf(
-            ", pos_rpm_set=%u, pos_rpm_real=%d, pos_set=%ld, pos_real=%ld, "
-            "turn_set=%ld, turn_real=%ld, angle_set=%u, angle_real=%u\r\n",
-            stepmotor.getMotorPositionRPM(), stepmotor.getRealTimeMotorPositionRPM(),
-            (long)stepmotor.getMotorPosition(), (long)stepmotor.getRealTimeMotorPosition(),
-            (long)stepmotor.getMotorPositionTurn(), (long)stepmotor.getRealTimeMotorPositionTurn(),
-            stepmotor.getMotorPositionAngle(), stepmotor.getRealTimeMotorPositionAngle());
+        int32_t position;
+        if (!stepmotor.getRealTimeMotorPositionX100(&position)) {
+            Serial.println(", position read failed.");
+            stopTest();
+            return;
+        }
+        Serial.printf(", pos_rpm_set=%u, pos_rpm_real=%d, pos_set=%ld, pos_real=%ld, turn_real=%ld, angle_real=%u\r\n",
+                      stepmotor.getMotorPositionRPM(), stepmotor.getRealTimeMotorPositionRPM(),
+                      (long)(TARGET_X100 / 100), (long)(position / 100), (long)stepmotor.getRealTimeMotorPositionTurn(),
+                      stepmotor.getRealTimeMotorPositionAngle());
+        const int64_t error = TARGET_X100 - position;
+        if (state == MOTOR_READY && error >= -POSITION_TOLERANCE_X100 && error <= POSITION_TOLERANCE_X100) {
+            Serial.println("Target reached.");
+            stopTest();
+        }
     } else {
         Serial.printf(", speed_rpm_set=%d, speed_rpm_real=%d\r\n", stepmotor.getMotorSpeedRPM(),
                       stepmotor.getRealTimeMotorSpeedRPM());
